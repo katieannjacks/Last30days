@@ -20,7 +20,7 @@ import concurrent.futures
 import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from collections import Counter
 
@@ -49,7 +49,7 @@ def _relevance_rank_key(post: Dict[str, Any]) -> float:
     similarly-relevant posts by discussion volume but is too small to lift an
     off-topic post (relevance ~0) above an on-topic one.
     """
-    eng = post.get("engagement", {})
+    eng = post.get("engagement") or {}
     total = (eng.get("score", 0) or 0) + (eng.get("num_comments", 0) or 0)
     return (post.get("relevance") or 0.0) + min(0.25, math.log10(total + 1) / 20.0)
 
@@ -70,6 +70,8 @@ def _apply_scores(post: Dict[str, Any], scored: Dict[str, int]) -> None:
     post["num_comments"] = scored["num_comments"]
     post.setdefault("engagement", {})["score"] = scored["score"]
     post["engagement"]["num_comments"] = scored["num_comments"]
+    # A backfilled count is a real one, including a real 0.
+    post["engagement"]["counts_verified"] = True
 
 
 def _discover(
@@ -173,6 +175,7 @@ def _enrich_one(post: Dict[str, Any]) -> Dict[str, Any]:
         if num is not None:
             post["num_comments"] = num
             post.setdefault("engagement", {})["num_comments"] = num
+            post["engagement"]["counts_verified"] = True
     except Exception:
         pass  # keep the post with whatever discovery gave us
     return post
@@ -223,9 +226,30 @@ def _slot_priority(topic: str, posts: List[Dict[str, Any]]) -> List[Dict[str, An
     post text) so slots go to posts likely to survive final ranking — keying
     on the same head token keeps the two paths from diverging. Falls back to
     token-overlap relevance when the topic yields no usable primary entity.
-    Within each tier the incoming
-    (score-first) order is preserved. Never raises; on any failure the
-    incoming order is returned unchanged.
+
+    The tier alone is not sufficient. When the primary entity's head token is
+    generic, every post carrying that word is grounded, the partition stops
+    discriminating, and a preserved score-first order hands every slot to the
+    biggest thread that merely mentions the word (2026-07-29 "AI second brain
+    personal knowledge base" run: the entity heads on "ai", so three
+    1.8k-3.1k upvote r/LocalLLaMA open-source-AI-policy threads claimed every
+    slot and were then demoted below the fold by final ranking, leaving the
+    run with no surfaced comments at all). So within each tier posts are
+    ordered by `_relevance_rank_key` itself — the very key the final display
+    sort uses. Calling it rather than reproducing its formula is the point: a
+    slot is a bet that the post will still be on screen once the comments are
+    attached, and a second implementation of that judgement is a second thing
+    to drift.
+
+    Ahead of that, posts are tiered by whether a slot can pay off at all:
+    known-nonempty threads first, then threads whose comment count is merely
+    unknown, then known-empty ones. RSS-discovered posts carry a placeholder
+    count of 0 until something backfills them, so treating every 0 as "empty"
+    would bury exactly the posts nothing is known about yet. Producers that
+    have a real count say so with `engagement["counts_verified"]`, which is
+    what separates a thread downvoted to zero from one never looked up.
+
+    Never raises; on any failure the incoming order is returned unchanged.
     """
     try:
         from . import relevance, rerank
@@ -233,22 +257,36 @@ def _slot_priority(topic: str, posts: List[Dict[str, Any]]) -> List[Dict[str, An
         def _post_text(post: Dict[str, Any]) -> str:
             return f"{post.get('title') or ''} {post.get('selftext') or ''}"
 
+        prepared = relevance.PreparedQuery(topic)
         entity = rerank._primary_entity(topic).lower()
+
         if entity:
             def _matches(post: Dict[str, Any]) -> bool:
                 return rerank._entity_grounded(_post_text(post), entity)
         else:
-            prepared = relevance.PreparedQuery(topic)
-
             def _matches(post: Dict[str, Any]) -> bool:
                 return relevance.token_overlap_relevance(prepared, _post_text(post)) > 0.24
+
+        def _payoff_tier(post: Dict[str, Any]) -> int:
+            engagement = post.get("engagement") or {}
+            if (engagement.get("num_comments") or 0) > 0:
+                return 2
+            return 0 if engagement.get("counts_verified") else 1
+
+        def _slot_key(post: Dict[str, Any]) -> Tuple[int, float]:
+            return (_payoff_tier(post), _relevance_rank_key(post))
 
         matches: List[Dict[str, Any]] = []
         misses: List[Dict[str, Any]] = []
         for post in posts:
             (matches if _matches(post) else misses).append(post)
+        matches.sort(key=_slot_key, reverse=True)
+        misses.sort(key=_slot_key, reverse=True)
         return matches + misses
-    except Exception:
+    except Exception as exc:
+        # The fallback is the score-first order this function exists to
+        # replace, so a silent failure looks exactly like the bug it fixes.
+        _log(f"slot ordering failed, falling back to score order: {exc}")
         return posts
 
 
@@ -303,8 +341,9 @@ def search_and_enrich(
     if len(posts) < before:
         _log(f"Relevance floor dropped {before - len(posts)} off-topic posts")
 
-    # Provisional score-first order so enrichment-slot selection has a stable
-    # within-tier order to preserve.
+    # Provisional score-first order. Slot selection sorts within its own tiers,
+    # so this only settles exact key ties there; it is the order the run falls
+    # back to if slot ordering fails.
     posts.sort(
         key=lambda p: (
             p.get("engagement", {}).get("score", 0) or 0,
@@ -314,9 +353,9 @@ def search_and_enrich(
         reverse=True,
     )
 
-    # Enrichment slot selection is relevance-aware: entity-matching posts
-    # claim the scarce comment slots first (score order preserved within
-    # each tier).
+    # Enrichment slot selection is relevance-aware: entity-matching posts claim
+    # the scarce comment slots first, ordered within each tier by the same key
+    # the final display sort below uses.
     posts = _enrich(_slot_priority(topic, posts), depth)
 
     # Final display order ranks relevance-first with a bounded engagement bonus,
